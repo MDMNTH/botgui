@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import itertools
+import os
 import pprint
 import random
 import re
@@ -21,6 +22,7 @@ from rapidfuzz import fuzz
 from yt_dlp import YoutubeDL
 
 import wavelink
+from utils.music.local_resource_paths import get_yt_cookie_path
 from utils.db import DBModel
 from utils.music.checks import can_connect
 from utils.music.converters import fix_characters, time_format, get_button_style
@@ -677,6 +679,13 @@ class LavalinkPlayer(wavelink.Player):
         return ""
 
     @property
+    def using_nodelink(self) -> bool:
+        return bool(self.node.info.get("isNodelink"))
+
+    def get_source_provider(self, source_name: str) -> str | None:
+        return providers_dict.get(source_name)
+
+    @property
     def position(self):
 
         if not self.current:
@@ -830,6 +839,12 @@ class LavalinkPlayer(wavelink.Player):
 
         if isinstance(event, wavelink.WebsocketClosed):
 
+            if event.code == 5001 or event.reason == "worker_failed":
+                cog = self.bot.get_cog("Music")
+                if cog:
+                    await cog.queue_worker_failed_reconnect(self, event=event)
+                return
+
             if event.code == 1000:
                 return
 
@@ -928,6 +943,29 @@ class LavalinkPlayer(wavelink.Player):
                     return
 
                 await self.bot.wait_until_ready()
+
+                if isinstance(event, wavelink.ExtraEvent):
+                    if event.name == "WorkerFailedEvent":
+                        cog = self.bot.get_cog("Music")
+                        if cog:
+                            await cog.queue_worker_failed_reconnect(self, event=event)
+                        continue
+
+                    if event.name in (
+                        "PlayerConnectedEvent",
+                        "PlayerCreatedEvent",
+                        "PlayerDestroyedEvent",
+                        "PlayerReconnectingEvent",
+                        "ConnectionStatusEvent",
+                        "VolumeChangedEvent",
+                        "FiltersChangedEvent",
+                        "SeekEvent",
+                        "PauseEvent",
+                        "EternalBoxInfoEvent",
+                        "EternalBoxJumpEvent",
+                        "StreamMetadataEvent",
+                    ):
+                        continue
 
                 if isinstance(event, wavelink.TrackEnd):
 
@@ -1197,6 +1235,10 @@ class LavalinkPlayer(wavelink.Player):
 
                     await self.process_next()
 
+                    continue
+
+                if isinstance(event, wavelink.ExtraEvent):
+                    print(f"Unhandled Wavelink extra event: {event.name} | data={repr(event.data)[:500]}")
                     continue
 
                 print(f"Unknown Wavelink event: {repr(event)}")
@@ -1650,12 +1692,13 @@ class LavalinkPlayer(wavelink.Player):
 
                         queries = [f"https://www.youtube.com/watch?v={track_data.ytid}&list=RD{track_data.ytid}"]
 
-                        if p_dict:=providers_dict.get(track_data.info["sourceName"]):
-                            providers = [p_dict] + [p for p in self.node.search_providers if p != p_dict]
-                        else:
-                            providers = self.node.search_providers
+                        if not self.using_nodelink:
+                            if p_dict := self.get_source_provider(track_data.info["sourceName"]):
+                                providers = [p_dict] + [p for p in self.node.search_providers if p != p_dict]
+                            else:
+                                providers = self.node.search_providers
 
-                        queries.extend([f"{sp}:{author.split(',')[0]}" for sp in providers])
+                            queries.extend([f"{sp}:{author.split(',')[0]}" for sp in providers])
 
                     #elif track_data.info["sourceName"] == "spotify" and "spotify" in self.node.info["sourceManagers"] and (spotify_tracks:=[t.identifier for t in tracks_search if t.info["sourceName"] == "spotify"]):
                     #    queries = ["sprec:seed_tracks=" + ",".join(set(spotify_tracks[:5]))]
@@ -1664,10 +1707,16 @@ class LavalinkPlayer(wavelink.Player):
                         queries = [f"dzrec:{deezer_tracks[0]}"]
 
                     else:
-                        if p_dict:=providers_dict.get(track_data.info["sourceName"]):
-                            providers = [p_dict] + [p for p in self.node.search_providers if p != p_dict]
+                        if self.using_nodelink:
+                            if p_dict := self.get_source_provider(track_data.info["sourceName"]):
+                                providers = [p_dict]
+                            else:
+                                providers = []
                         else:
-                            providers = self.node.search_providers
+                            if p_dict := self.get_source_provider(track_data.info["sourceName"]):
+                                providers = [p_dict] + [p for p in self.node.search_providers if p != p_dict]
+                            else:
+                                providers = self.node.search_providers
 
                         queries = [f"{sp}:{author.split(',')[0]}" for sp in providers]
 
@@ -1682,7 +1731,11 @@ class LavalinkPlayer(wavelink.Player):
                                 requester=self.bot.user.id
                             )
                         except Exception as e:
-                            if [err for err in ("Could not find tracks from mix", "Could not read mix page") if err in str(e)] and self.native_yt:
+                            if (
+                                not self.using_nodelink
+                                and [err for err in ("Could not find tracks from mix", "Could not read mix page") if err in str(e)]
+                                and self.native_yt
+                            ):
                                 try:
                                     tracks_ytsearch = await self.node.get_tracks(
                                         f"{query}:\"{track_data.author}\"",
@@ -1980,6 +2033,13 @@ class LavalinkPlayer(wavelink.Player):
                                 pass
 
                         else:
+                            if self.using_nodelink:
+                                self.played.append(track)
+                                self.locked = False
+                                self.native_yt = True
+                                await self.process_next()
+                                return
+
                             tracks = []
 
                             exceptions = ""
@@ -2181,7 +2241,8 @@ class LavalinkPlayer(wavelink.Player):
 
         self.current = track
 
-        self.current_encoded = kwargs.pop("temp_id", None) or track.id
+        temp_id = kwargs.pop("temp_id", None)
+        self.current_encoded = temp_id or track.id
 
         if self.node.version == 3:
 
@@ -2196,7 +2257,7 @@ class LavalinkPlayer(wavelink.Player):
             payload.update(kwargs)
 
             if end > 0:
-                payload['endTime'] = str(end)
+                payload['endTime'] = int(end)
 
             await self.node._send(**payload, **kwargs)
         else:
@@ -2213,20 +2274,29 @@ class LavalinkPlayer(wavelink.Player):
             else:
                 pause = self.paused
 
-            payload = {
-                "encodedTrack": self.current_encoded,
-                "volume": vol,
-                "position": int(start),
-                "paused": pause,
-                "filters": self.filters,
-            }
+            payload_track = self.current
+
+            if isinstance(self.current, PartialTrack):
+                if not self.current_encoded:
+                    raise TypeError("PartialTrack requer um encoded track válido para reprodução v4.")
+                payload_track = self.current_encoded
+
+            payload = self._build_v4_play_payload(
+                payload_track,
+                start=start,
+                end=end,
+                volume=vol,
+                paused=pause,
+                filters=self.filters,
+            )
+            payload["track"]["encoded"] = self.current_encoded
 
             if end > 0:
-                payload['endTime'] = str(end)
+                payload['endTime'] = int(end)
 
             if track.source_name == "youtube":
                 try:
-                    payload["userData"] = {"oauth-token": self.extra_info["guild-yt-oauth"][0]}
+                    payload['track']["userData"] = {"oauth-token": self.extra_info["guild-yt-oauth"][0]}
                 except KeyError:
                     pass
 
@@ -3233,10 +3303,13 @@ class LavalinkPlayer(wavelink.Player):
             if not search_queries:
 
                 if not force and track.info["sourceName"] in self.node.info.get("sourceManagers", []) and (not self.node.only_use_native_search_providers or track.info["sourceName"] in native_sources):
-
-
-
                     search_queries = [track.uri]
+                elif self.using_nodelink:
+                    provider = self.get_source_provider(track.info["sourceName"])
+                    if provider:
+                        search_queries = [f"{provider}:{track.single_title} - {', '.join(track.authors)}"]
+                    else:
+                        search_queries = [track.search_uri]
                 else:
                     search_queries = []
                     for sp in self.node.partial_providers:
@@ -3256,13 +3329,16 @@ class LavalinkPlayer(wavelink.Player):
                     try:
                         result = (await self.node.get_tracks(query, track_cls=LavalinkTrack, playlist_cls=LavalinkPlaylist, check_title = 60 if query.startswith(("ytmsearch", "ytsearch", "scsearch")) else 75))
                     except Exception as e:
-                        if track.info["sourceName"] == "youtube" and any(e in str(e) for e in (
+                        if (
+                            not self.using_nodelink
+                            and track.info["sourceName"] == "youtube"
+                            and any(e in str(e) for e in (
                             "This video is not available",
                             "YouTube WebM streams are currently not supported.",
                             "Video returned by YouTube isn't what was requested",
                             "The video returned is not what was requested.",
-                        )
-                               ):
+                        ))
+                        ):
                             cog = self.bot.get_cog("Music")
                             cog.remove_provider(self.node.search_providers, ["ytsearch", "ytmsearch"])
                             cog.remove_provider(self.node.partial_providers, ["ytsearch:\"{isrc}\"",
@@ -3289,9 +3365,10 @@ class LavalinkPlayer(wavelink.Player):
                 except:
                     pass
 
-                has_exclude_tags = any(tag for tag in exclude_tags if tag.lower() in track.title.lower())
+                if result is None:
+                    result = []
 
-                tracks.extend(result)
+                has_exclude_tags = any(tag for tag in exclude_tags if tag.lower() in track.title.lower())
 
                 for t in result:
 
@@ -3826,6 +3903,30 @@ class LavalinkPlayer(wavelink.Player):
 class CustomYTDL(YoutubeDL):
     def save_cookies(self):
         pass
+
+
+def get_ytdlp_cookiefile():
+    custom_cookiefile = os.environ.get("YT_DLP_COOKIEFILE")
+
+    if custom_cookiefile:
+        custom_cookiefile = os.path.abspath(custom_cookiefile)
+        if os.path.isfile(custom_cookiefile):
+            return custom_cookiefile
+
+    default_cookiefile = get_yt_cookie_path()
+    if os.path.isfile(default_cookiefile):
+        return default_cookiefile
+
+    return None
+
+
+def build_ytdl_options(options: dict):
+    final_options = dict(options)
+
+    if cookiefile := get_ytdlp_cookiefile():
+        final_options["cookiefile"] = cookiefile
+
+    return final_options
 
 
 def music_mode(bot: BotCore):

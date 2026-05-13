@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import pickle
+import platform
 import subprocess
 import traceback
 from configparser import ConfigParser
@@ -36,8 +37,9 @@ from utils.music.checks import check_pool_bots
 from utils.music.errors import GenericError
 from utils.music.lastfm_tools import LastFM
 from utils.music.local_lavalink import run_lavalink
+from utils.music.local_resource_paths import get_auto_lavalink_ini_path, get_lavalink_ini_path
 from utils.music.models import music_mode, LavalinkPlayer, LavalinkPlaylist, LavalinkTrack, PartialTrack, \
-    native_sources, CustomYTDL
+    native_sources, CustomYTDL, build_ytdl_options
 from utils.music.remote_lavalink_serverlist import get_lavalink_servers
 from utils.others import CustomContext, token_regex, sort_dict_recursively
 from utils.owner_panel import PanelView
@@ -107,7 +109,7 @@ class BotPool:
         self.cache_updater_task: Optional[asyncio.Task] = None
         self.lyric_data_cache = TTLCache(maxsize=30000, ttl=600*10)
         self.ytdl = CustomYTDL(
-            {
+            build_ytdl_options({
                 'format': 'webm[abr>0]/bestaudio/best',
                 'extract_flat': True,
                 'quiet': True,
@@ -135,7 +137,7 @@ class BotPool:
                         "skip": ["webpage", "authcheck"]
                     }
                 }
-            }
+            })
         )
 
         self.load_cache()
@@ -226,7 +228,9 @@ class BotPool:
                     lavalink_initial_ram=self.config['LAVALINK_INITIAL_RAM'],
                     lavalink_ram_limit=self.config['LAVALINK_RAM_LIMIT'],
                     lavalink_additional_sleep=int(self.config['LAVALINK_ADDITIONAL_SLEEP']),
-                    use_jabba=self.config["USE_JABBA"]
+                    lavalink_cpu_cores=self.config["LAVALINK_CPU_CORES"],
+                    use_jabba=self.config["USE_JABBA"],
+                    local_audio_server=self.config["LOCAL_AUDIO_SERVER"],
                 )
             )
         except Exception:
@@ -370,7 +374,7 @@ class BotPool:
                     backoff += 2
                     retries += 1
 
-        if data['identifier'] == 'LOCAL' and self.mongo_database and data["info"]["check_version"] > 3 and [i for i in data["info"].get("plugins", {}) if i["name"] == "youtube-plugin"]:
+        if data['identifier'] == 'LOCAL' and self.mongo_database and data["info"]["check_version"] > 3:
 
             try:
                 mongo_data = await self.mongo_database._connect["global"]["global"].find_one({"_id": "youtube_data"}) or {}
@@ -378,15 +382,41 @@ class BotPool:
                 traceback.print_exc()
             else:
                 if tokens:=mongo_data.get("refresh_tokens"):
+                    raw_plugins = data["info"].get("plugins", {})
+                    is_nodelink = data["info"].get("isNodelink")
+
+                    if isinstance(raw_plugins, dict):
+                        plugins = raw_plugins
+                    elif isinstance(raw_plugins, list):
+                        plugins = {
+                            p.get("name"): p.get("version")
+                            for p in raw_plugins
+                            if isinstance(p, dict) and p.get("name")
+                        }
+                    else:
+                        plugins = {}
+
                     for v in tokens.values():
                         try:
                             async with ClientSession() as session:
-                                resp = await session.post(
-                                    f"{data['rest_uri']}/youtube", headers=headers,
-                                    json={"refreshToken": v}
-                                )
-                                if resp.status != 204:
-                                    resp.raise_for_status()
+                                if "youtube-plugin" in plugins:
+                                    resp = await session.post(
+                                        f"{data['rest_uri']}/youtube", headers=headers,
+                                        json={"refreshToken": v}, timeout=30
+                                    )
+                                elif is_nodelink:
+                                    resp = await session.patch(
+                                        f"{data['rest_uri']}/v4/youtube/config", headers=headers,
+                                        json={"refreshToken": v}, timeout=30
+                                    )
+                                else:
+                                    print(
+                                        f"🌋 - Endpoint de refreshToken do YouTube não suportado no servidor local: "
+                                        f"{data['identifier']}"
+                                    )
+                                    break
+
+                                resp.raise_for_status()
                         except Exception as e:
                             print(f"🌋 - Falha ao aplicar o Youtube refreshToken no servidor lavalink: {data['identifier']} - {repr(e)}")
                             break
@@ -588,17 +618,17 @@ class BotPool:
                 ini_file = None
             except Exception:
                 traceback.print_exc()
-                ini_file = "auto_lavalink.ini"
+                ini_file = get_auto_lavalink_ini_path()
                 print(f"Baixando lista de servidores lavalink (arquivo: {ini_file})")
                 try:
                     r = requests.get(self.config["LAVALINK_SERVER_LIST"], allow_redirects=False)
-                    with open("auto_lavalink.ini", 'wb') as f:
+                    with open(ini_file, 'wb') as f:
                         f.write(r.content)
                     r.close()
                 except Exception:
                     traceback.print_exc()
         else:
-            ini_file = "lavalink.ini"
+            ini_file = get_lavalink_ini_path()
 
         for key, value in self.config.items():
 

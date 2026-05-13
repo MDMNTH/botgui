@@ -180,7 +180,25 @@ class WebSocket:
         if op == 'ready':
             if self._node.version == 3:
                 return
+
+            previous_session = self._node.session_id
             self._node.session_id = data["sessionId"]
+
+            # Session ID changed — worker restarted and all players were lost.
+            # Re-dispatch voice state and rebuild active players, since a new
+            # v4 session starts without any prior player state.
+            if previous_session and previous_session != self._node.session_id:
+                __log__.warning(
+                    f"WEBSOCKET | {self._node.identifier} | Session ID changed "
+                    f"({previous_session} -> {self._node.session_id}), "
+                    f"restoring {len(self._node.players)} player(s)."
+                )
+                for player in list(self._node.players.values()):
+                    try:
+                        self.bot.loop.create_task(player._restore_v4_player_state())
+                    except Exception as e:
+                        __log__.error(f"WEBSOCKET | Failed to restore player state: {e}")
+
             self.bot.dispatch("wavelink_node_ready", self._node)
 
         elif op == 'stats':
@@ -194,6 +212,10 @@ class WebSocket:
                 return
 
             listener, payload = self._get_event_payload(data['type'], data)
+
+            if not payload:
+                __log__.debug(f"WEBSOCKET | op: unknown event: {listener}")
+                return
 
             __log__.debug(f'WEBSOCKET | op: event:: {data}')
 
@@ -227,6 +249,18 @@ class WebSocket:
             return 'wavelink_track_stuck', TrackStuck(data)
         elif name == 'WebSocketClosedEvent':
             return 'wavelink_websocket_closed', WebsocketClosed(data)
+        elif name == 'MixStartedEvent':
+            return 'wavelink_mix_started', MixStarted(data)
+        elif name == 'MixEndedEvent':
+            return 'wavelink_mix_ended', MixEnded(data)
+        elif name == 'LyricsFoundEvent':
+            return 'wavelink_lyrics_found', LyricsFound(data)
+        elif name == 'LyricsLineEvent':
+            return 'wavelink_lyrics_line', LyricsLine(data)
+        elif name == 'LyricsNotFoundEvent':
+            return 'wavelink_lyrics_not_found', LyricsNotFound(data)
+        else:
+            return f'wavelink_{name}', ExtraEvent(name, data)
 
     async def _send(self, **data):
         if self.is_connected:

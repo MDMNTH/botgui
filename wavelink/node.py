@@ -26,6 +26,7 @@ import inspect
 import json
 import logging
 import os
+import pprint
 import re
 import traceback
 from typing import Any, Callable, Dict, Optional, Union
@@ -285,9 +286,10 @@ class Node:
 
     async def update_player(self, guild_id: int, data: dict, replace: bool = False):
 
+        player = self._client.bot.music.players[guild_id]
+
         if not self.session_id:
             try:
-                player = self._client.bot.music.players[guild_id]
                 player._new_node_task = player.bot.loop.create_task(player._wait_for_new_node())
                 return
             except:
@@ -296,31 +298,235 @@ class Node:
 
         no_replace: bool = not replace
 
-        uri: str = f"{self.rest_uri}/v4/sessions/{self.session_id}/players/{guild_id}?noReplace={no_replace}"
+        no_replace_qs = "true" if no_replace else "false"
+        uri: str = f"{self.rest_uri}/v4/sessions/{self.session_id}/players/{guild_id}?noReplace={no_replace_qs}"
 
-        retries = 3
+        if data.get("filters") == {}:
+            try:
+                del data["filters"]
+            except KeyError:
+                pass
 
-        while retries > 0:
+        if self.info.get("isNodelink"):
+            # nodelink fix
 
-            async with self.session.patch(url=uri, json=data, headers=self._websocket.headers) as resp:
+            if not data.get("track"):
+                try:
+                    data["volume"]
+                except KeyError:
+                    pass
+
+            if not data.get("filters"):
 
                 try:
-                    resp_data = await resp.json()
-                except:
-                    resp_data = await resp.text()
+                    del data["filters"]
+                except KeyError:
+                    pass
 
-                if resp.status == 200:
-                    return resp_data
+            try:
+                if not data["track"]["pluginInfo"]:
+                    del data["track"]["pluginInfo"]
+            except KeyError:
+                pass
+        else:
+            try:
+                if not data["voice"].get("channelId"):
+                    del data["voice"]["channelId"]
+            except KeyError:
+                pass
 
-                retries -= 1
+            try:
+                del data["track"]["pluginInfo"]
+            except KeyError:
+                pass
 
-                await asyncio.sleep(1.5)
+        try:
+            player.status.update(data)
+        except AttributeError:
+            player.status = data
+
+        async with self.session.patch(url=uri, json=data, headers=self._websocket.headers) as resp:
+
+            try:
+                resp_data = await resp.json()
+            except:
+                resp_data = await resp.text()
+
+            if resp.status == 200:
+                return resp_data
+
+            # Nodelink: worker restarted — player no longer exists in the new session.
+            # Re-send voice state and, if a track was active, rebuild the full payload.
+            if resp.status == 404 and self.info.get("isNodelink"):
+                __log__.warning(
+                    f"NODE | {self.identifier} | Player not found (worker restart?). "
+                    f"Attempting to recreate player for guild {guild_id}."
+                )
+                try:
+                    return await self._recreate_nodelink_player(player=player, guild_id=guild_id, original_data=data)
+                except Exception as rebuild_err:
+                    __log__.error(f"NODE | {self.identifier} | Failed to recreate player: {rebuild_err}")
+                return
+
+            await asyncio.sleep(1.5)
 
         if new_node := self._client.get_best_node(ignore_node=self):
             await self.players[guild_id].change_node(new_node.identifier)
             return
 
-        raise WavelinkException(f"{self.identifier}: UpdatePlayer Failed = {resp.status}: {resp_data}")
+        raise WavelinkException(f"{self.identifier}: UpdatePlayer Failed = {resp.status}: {resp_data}" + f"\n\nData info:\n{pprint.pformat(data)}\n")
+
+    async def _recreate_nodelink_player(self, player: Player, guild_id: int, original_data: dict):
+        if getattr(player, "_nodelink_recreating", False):
+            __log__.warning(
+                f"NODE | {self.identifier} | Player recreate already in progress for guild {guild_id}. Skipping duplicate attempt."
+            )
+            return
+
+        player._nodelink_recreating = True
+
+        try:
+            last_error = None
+
+            for attempt, delay in enumerate((0, 0.75, 1.5, 3), start=1):
+                if delay:
+                    await asyncio.sleep(delay)
+
+                rebuild_payload = {}
+
+                try:
+                    rebuild_payload["voice"] = {
+                        "sessionId": player._voice_state["sessionId"],
+                        "token": player._voice_state["event"]["token"],
+                        "endpoint": player._voice_state["event"]["endpoint"],
+                        "channelId": str(player.channel_id) if player.channel_id else None,
+                    }
+                except KeyError:
+                    if "voice" in original_data:
+                        rebuild_payload["voice"] = dict(original_data["voice"])
+
+                if player.current and player.current_encoded:
+                    rebuild_payload.update(
+                        {
+                            "track": {
+                                "encoded": player.current_encoded,
+                            },
+                            "volume": player.volume,
+                            "position": int(player.position),
+                            "paused": player.paused,
+                        }
+                    )
+                    if player.filters:
+                        rebuild_payload["filters"] = player.filters
+
+                for key, value in original_data.items():
+                    rebuild_payload.setdefault(key, value)
+
+                rebuild_uri = f"{self.rest_uri}/v4/sessions/{self.session_id}/players/{guild_id}?noReplace=false"
+
+                async with self.session.patch(url=rebuild_uri, json=rebuild_payload, headers=self._websocket.headers) as rebuild_resp:
+                    if rebuild_resp.status == 200:
+                        __log__.info(
+                            f"NODE | {self.identifier} | Player recreated successfully for guild {guild_id} on attempt {attempt}."
+                        )
+                        return await rebuild_resp.json()
+
+                    try:
+                        rebuild_data = await rebuild_resp.json()
+                    except Exception:
+                        rebuild_data = await rebuild_resp.text()
+
+                    last_error = f"{rebuild_resp.status} | {rebuild_data}"
+
+                    if rebuild_resp.status not in (404, 409):
+                        __log__.error(
+                            f"NODE | {self.identifier} | Recreate player failed for guild {guild_id}: {last_error}"
+                        )
+                        return
+
+                    __log__.warning(
+                        f"NODE | {self.identifier} | Recreate player retry {attempt} for guild {guild_id}: {last_error}"
+                    )
+
+            __log__.error(
+                f"NODE | {self.identifier} | Exhausted recreate retries for guild {guild_id}. Last error: {last_error}"
+            )
+        finally:
+            player._nodelink_recreating = False
+
+    def _require_v4(self):
+        if self.version < 4:
+            raise WavelinkException(f"{self.identifier}: This endpoint requires a v4-compatible server.")
+
+    def _require_session(self):
+        self._require_v4()
+        if not self.session_id:
+            raise MissingSessionID(self)
+
+    def _player_uri(self, guild_id: int, suffix: str = "") -> str:
+        self._require_session()
+        base = f"{self.rest_uri}/v4/sessions/{self.session_id}/players/{guild_id}"
+        if suffix:
+            if not suffix.startswith("/"):
+                suffix = f"/{suffix}"
+            base += suffix
+        return base
+
+    @staticmethod
+    def _track_to_encoded(track: Union[Track, str, dict]) -> str:
+        if isinstance(track, Track):
+            return track.id
+        if isinstance(track, str):
+            return track
+        if isinstance(track, dict):
+            encoded = track.get("encoded") or track.get("track")
+            if encoded:
+                return encoded
+        raise TypeError("track must be a Track, encoded track string or payload dict containing 'encoded'.")
+
+    @staticmethod
+    def _track_to_payload(track: Union[Track, str, dict], *, user_data: Any = None,
+                          audio_track_id: str = None, include_plugin_info: bool = True) -> dict:
+        if isinstance(track, Track):
+            payload = {"encoded": track.id}
+            if include_plugin_info:
+                plugin_info = track.info.get("pluginInfo", {})
+                if plugin_info:
+                    payload["pluginInfo"] = plugin_info
+        elif isinstance(track, str):
+            payload = {"encoded": track}
+        elif isinstance(track, dict):
+            payload = dict(track)
+        else:
+            raise TypeError("track must be a Track, encoded track string or payload dict.")
+
+        if user_data is not None:
+            payload["userData"] = user_data
+
+        if audio_track_id is not None:
+            payload["audioTrackId"] = audio_track_id
+
+        return payload
+
+    async def _json_request(self, method: str, url: str, *, json_data: dict = None, params: dict = None,
+                            expected_status: tuple = (200,), allow_empty: bool = False):
+        async with self.session.request(method, url, json=json_data, params=params, headers=self.headers) as resp:
+            if resp.status in expected_status:
+                if allow_empty or resp.status == 204:
+                    return None
+                try:
+                    return await resp.json()
+                except Exception:
+                    return await resp.text()
+
+            try:
+                resp_data = await resp.json()
+            except Exception:
+                resp_data = await resp.text()
+
+            raise WavelinkException(
+                f"{self.identifier}: {method.upper()} {url} failed = {resp.status}: {resp_data}"
+            )
 
     async def get_tracks(self, query: str, *, retry_on_failure: bool = False, **kwargs) -> Union[list, TrackPlaylist, None]:
         """|coro|
@@ -452,7 +658,7 @@ class Node:
         except AttributeError:
             tracks = new_data
 
-        if loadtype == 'track':
+        if loadtype == 'track' and new_data:
             tracks = [new_data]
 
         if not tracks:
@@ -587,12 +793,12 @@ class Node:
 
         try:
             return bool(self.info["plugins"]["lyrics"])
-        except KeyError:
+        except:
             pass
 
         try:
             return bool(self.info["plugins"]["java-lyrics-plugin"])
-        except KeyError:
+        except:
             pass
 
         return False
@@ -606,6 +812,124 @@ class Node:
             if r.status not in (200, 404):
                 r.raise_for_status()
             return await r.json()
+
+    async def update_session(self, *, resuming: bool = None, timeout: int = None):
+        self._require_session()
+        payload = {}
+        if resuming is not None:
+            payload["resuming"] = resuming
+        if timeout is not None:
+            payload["timeout"] = int(timeout)
+        if not payload:
+            return None
+        return await self._json_request(
+            "PATCH",
+            f"{self.rest_uri}/v4/sessions/{self.session_id}",
+            json_data=payload
+        )
+
+    async def load_lyrics(self, track: Union[Track, str, dict], *, language: str = None):
+        encoded = self._track_to_encoded(track)
+        params = {"encodedTrack": encoded}
+        if language:
+            params["lang"] = language
+        return await self._json_request("GET", f"{self.rest_uri}/v4/loadlyrics", params=params)
+
+    async def load_chapters(self, track: Union[Track, str, dict]):
+        encoded = self._track_to_encoded(track)
+        return await self._json_request(
+            "GET",
+            f"{self.rest_uri}/v4/loadchapters",
+            params={"encodedTrack": encoded}
+        )
+
+    async def load_meaning(self, track: Union[Track, str, dict], *, language: str = None):
+        encoded = self._track_to_encoded(track)
+        params = {"encodedTrack": encoded}
+        if language:
+            params["lang"] = language
+        return await self._json_request("GET", f"{self.rest_uri}/v4/meaning", params=params)
+
+    async def track_stream(self, track: Union[Track, str, dict], *, itag: int = None):
+        encoded = self._track_to_encoded(track)
+        params = {"encodedTrack": encoded}
+        if itag is not None:
+            params["itag"] = int(itag)
+        return await self._json_request("GET", f"{self.rest_uri}/v4/trackstream", params=params)
+
+    async def load_stream(self, track: Union[Track, str, dict], *, volume: int = 100, position: int = 0,
+                          filters: dict = None) -> bytes:
+        encoded = self._track_to_encoded(track)
+        payload = {
+            "encodedTrack": encoded,
+            "volume": int(volume),
+            "position": int(position),
+        }
+        if filters is not None:
+            payload["filters"] = filters
+
+        async with self.session.post(f"{self.rest_uri}/v4/loadstream", json=payload, headers=self.headers) as resp:
+            if resp.status == 200:
+                return await resp.read()
+
+            try:
+                resp_data = await resp.json()
+            except Exception:
+                resp_data = await resp.text()
+
+            raise WavelinkException(
+                f"{self.identifier}: POST {self.rest_uri}/v4/loadstream failed = {resp.status}: {resp_data}"
+            )
+
+    async def subscribe_lyrics(self, guild_id: int, *, skip_track_source: bool = False):
+        skip_track_source_qs = "true" if skip_track_source else "false"
+        return await self._json_request(
+            "POST",
+            f"{self._player_uri(guild_id, 'lyrics/subscribe')}?skipTrackSource={skip_track_source_qs}",
+            expected_status=(204,),
+            allow_empty=True
+        )
+
+    async def unsubscribe_lyrics(self, guild_id: int):
+        return await self._json_request(
+            "DELETE",
+            self._player_uri(guild_id, "lyrics/subscribe"),
+            expected_status=(204,),
+            allow_empty=True
+        )
+
+    async def add_mix(self, guild_id: int, track: Union[Track, str, dict], *, volume: float = None,
+                      user_data: Any = None, audio_track_id: str = None):
+        payload = {"track": self._track_to_payload(track, user_data=user_data, audio_track_id=audio_track_id,
+                                                   include_plugin_info=False)}
+        if volume is not None:
+            payload["volume"] = float(volume)
+        return await self._json_request(
+            "POST",
+            self._player_uri(guild_id, "mix"),
+            json_data=payload,
+            expected_status=(201,)
+        )
+
+    async def get_mixes(self, guild_id: int):
+        return await self._json_request("GET", self._player_uri(guild_id, "mix"))
+
+    async def update_mix(self, guild_id: int, mix_id: str, *, volume: float):
+        return await self._json_request(
+            "PATCH",
+            self._player_uri(guild_id, f"mix/{quote(str(mix_id), safe='')}"),
+            json_data={"volume": float(volume)},
+            expected_status=(204,),
+            allow_empty=True
+        )
+
+    async def remove_mix(self, guild_id: int, mix_id: str):
+        return await self._json_request(
+            "DELETE",
+            self._player_uri(guild_id, f"mix/{quote(str(mix_id), safe='')}"),
+            expected_status=(204,),
+            allow_empty=True
+        )
 
     def get_player(self, guild_id: int) -> Optional[Player]:
         """Retrieve a player object associated with the Node.
