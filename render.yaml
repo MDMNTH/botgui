@@ -1,9 +1,9 @@
 services:
   - type: web
-    name: museheart_music
+    name: botgui_music
     env: python
     plan: free
-    repo: https://github.com/zRitsu/MuseHeart-MusicBot.git
+    repo: https://github.com/MDMNTH/botgui.git
     buildCommand: pip3 install -r requirements.txt --no-cache-dir
     startCommand: python3 main.py
     envVars:
@@ -25,4 +25,4 @@ services:
         value: true
       - key: AUTO_DOWNLOAD_LAVALINK_SERVERLIST
         value: true
-    autoDeploy: false # optional
+    autoDeploy: true # optional
